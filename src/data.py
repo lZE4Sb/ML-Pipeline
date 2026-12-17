@@ -1,3 +1,5 @@
+"""Data loading, preprocessing, and split utilities for the pipeline."""
+
 import numpy as np
 import pandas as pd
 from omegaconf import OmegaConf
@@ -128,7 +130,15 @@ BOX_COX_COLS = ['LotFrontage', 'YearBuilt', '1stFlrSF',
 ##### DATA PREPARATION FUNCTIONS #####
 
 def load_data(cfg):
-    '''Load the dataset from the CSV file.'''
+    """Load the training dataset from the CSV file.
+
+    Args:
+        cfg: OmegaConf config with ``paths.train_csv``, ``data.id_col`` and
+            ``general.debug`` fields.
+
+    Returns:
+        DataFrame loaded from the CSV (truncated to 10% if debug is enabled).
+    """
     df = pd.read_csv(cfg.paths.train_csv, index_col=cfg.data.id_col)
     if cfg.general.debug: #takes first 10 percent of dataset
         part = round(len(df) / 10)
@@ -136,13 +146,31 @@ def load_data(cfg):
     return df
 
 def stateless_preprocessing(df):
-    '''Fill missing values that means lack of house option with 'None' or 0.0.'''
+    """Fill missing values indicating an absent house feature.
+
+    Categorical "absence" columns are filled with 'None' and ``GarageYrBlt``
+    (no garage) with 0.
+
+    Args:
+        df: Raw input DataFrame.
+
+    Returns:
+        DataFrame with the missing values filled.
+    """
     df[FILL_NONE_COLS] = df[FILL_NONE_COLS].fillna('None')
     df['GarageYrBlt'] = df['GarageYrBlt'].fillna(0)
     return df
 
 def make_test_split(cfg, df):
-    '''Split the dataset into training and testing sets if test size > 0'''
+    """Split the dataset into training and test sets when a test size is set.
+
+    Args:
+        cfg: OmegaConf config with ``data.test_size`` and ``general.seed``.
+        df: Input DataFrame.
+
+    Returns:
+        Tuple ``(df, test)`` where ``test`` is None when ``test_size`` is 0.
+    """
     if cfg.data.test_size > 0:
         df, test = train_test_split(df, 
                                     test_size=cfg.data.test_size,
@@ -152,6 +180,20 @@ def make_test_split(cfg, df):
     return df, test
 
 def make_pipeline(cfg, df):    
+    """Build the preprocessing pipeline selected in the config.
+
+    Combines imputation, ordinal/target encoding, skewness correction and
+    scaling for the ``linear`` pipeline, or ordinal/categorical encoding for
+    the ``boosting`` pipeline (XGBoost additionally gets an ordinal encoder
+    because it cannot handle unknown categorical values).
+
+    Args:
+        cfg: OmegaConf config with ``data.pipeline`` and ``model_class``.
+        df: DataFrame used to determine columns for scaling.
+
+    Returns:
+        A scikit-learn ``Pipeline`` ready for ``fit_transform``.
+    """
     imputer_transformer = ColumnTransformer(
         transformers=[
             ('num', SimpleImputer(strategy='median'), FILL_MEDIAN_COLS), 
@@ -244,10 +286,21 @@ def make_pipeline(cfg, df):
 
 def create_splits(cfg, df, col_name = 'fold'
 ) -> pd.DataFrame: 
-    '''
-    Creates train/validation or k-fold split column for the given DataFrame.
-    Uses bin stratification for continuous target if specified.
-    '''
+    """
+    Add a fold/validation column to the DataFrame.
+
+    Creates either a single train/validation split or a k-fold split and
+    supports stratification, binning a continuous target into quantiles when
+    it has many unique values.
+
+    Args:
+        cfg: OmegaConf config with ``data.*`` split settings.
+        df: Input DataFrame.
+        col_name: Name of the column to write the split labels into.
+
+    Returns:
+        DataFrame with the new ``col_name`` column.
+    """
     df = df.copy()
 
     target_col = cfg.data.target_col
@@ -305,16 +358,20 @@ def create_splits(cfg, df, col_name = 'fold'
 ### IN-CV CYCLE FUNCTION ###
 
 def prepare_data_by_folds(cfg, df, pipeline, fold=0):
-    '''
-    Prepares training and validation data through
-    preprocessing pipeline for a specific fold.
-    
+    """Prepare training and validation data for a specific fold.
+
+    Fits the pipeline on the training part of the fold and transforms both
+    the training and validation parts.
+
     Args:
-        cfg: config dict
-        df: DataFrame containing the data with a 'fold' column
-        pipeline: Preprocessing sklearn pipeline to transform features
-        fold: Current fold number (int)
-        '''
+        cfg: OmegaConf config with the target column name.
+        df: DataFrame containing the data with a 'fold' column.
+        pipeline: Preprocessing sklearn pipeline to transform features.
+        fold: Current fold number.
+
+    Returns:
+        Tuple ``(X_train, y_train, X_val, y_val)``.
+    """
     target_col = cfg.data.target_col
 
     X_train = df[df['fold'] != fold].drop(['fold', target_col], axis=1)

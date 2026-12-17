@@ -1,4 +1,8 @@
+"""Boosting (XGBoost/LightGBM/CatBoost) training and Optuna optimization."""
+
+import copy
 import os
+import shutil
 
 import catboost as cat
 import joblib
@@ -30,7 +34,7 @@ from src.metrics import (
     get_metrics,
     get_objective_metric,
 )
-from src.predictions import predict_by_task
+from src.predictions import average_predictions, predict_by_task
 
 cfg = OmegaConf.load('config.yaml')
 
@@ -52,9 +56,21 @@ MODEL_CLASSES = {
 ### DATA PREPARATION ###
 
 def prepare_cat_columns(df):
+    """Prepare categorical columns for boosting models.
+
+    Converts object columns to pandas ``category`` dtype and fills missing
+    values with 'missing' (CatBoost cannot handle NaN in categoricals).
+
+    Args:
+        df: Input DataFrame.
+
+    Returns:
+        Tuple ``(df, cat_features)`` with the updated DataFrame and the list
+        of categorical feature names.
+    """
     cat_features = df.select_dtypes(include=[object]).columns.tolist()
-    df[cat_features] = df[cat_features].fillna('missing').astype(str) 
-    # idk, but looks like catboost cannot work with misses in categorical features
+    # CatBoost cannot work with missing values in categorical features
+    df[cat_features] = df[cat_features].fillna('missing').astype(str)
     df[cat_features] = df[cat_features].astype('category')
 
     return df, cat_features
@@ -63,18 +79,21 @@ def prepare_cat_columns(df):
 
 def build_model_and_fit_params(cfg,
                                cat_features = None):
-    '''
-    Build model and fit parameters from config.
+    """Build a model instance and its ``fit`` parameters from the config.
+
     Args:
-        cfg: OmegaConf config with model_class, task_type, and model-specific settings
-        cat_features: List of categorical feature indices/names (for CatBoost only)
+        cfg: OmegaConf config with ``model_class``, ``task_type`` and
+            model-specific settings.
+        cat_features: List of categorical feature names (CatBoost only).
+
     Returns:
-        model: Instantiated model (based on task_type)
-        fit_params: Dict of parameters for model.fit()
+        Tuple ``(model, fit_params)`` where ``model`` is the instantiated
+        estimator and ``fit_params`` the keyword arguments for ``model.fit``.
+
     Example:
         >>> model, fit_params = build_model_and_fit_params(cfg, cat_features=[0, 2, 5])
-        >>> model.fit(X_train, y_train, , **fit_params)
-    '''
+        >>> model.fit(X_train, y_train, **fit_params)
+    """
     # building model
     model_class = cfg.model_class # lgbm | xgb | cat
     task_type = cfg.task_type     # regression | binary | multiclass
@@ -103,7 +122,15 @@ def build_model_and_fit_params(cfg,
 ### FOLD FUNCTIONS ###
 
 def extract_losses(cfg, model):
-    """Returns (train_losses, val_losses) regardless of library key naming."""
+    """Extract training and validation losses regardless of library key naming.
+
+    Args:
+        cfg: OmegaConf config with ``model_class``.
+        model: Fitted boosting model.
+
+    Returns:
+        Tuple ``(train_losses, val_losses)``.
+    """
     model_class = cfg.model_class
     if model_class == 'xgb':
         evals = model.evals_result()
@@ -126,6 +153,18 @@ def extract_losses(cfg, model):
 
 
 def get_predictions_and_losses(cfg, X_train, y_train, X_val, y_val, model, fit_params):
+    """Fit a boosting model and return predictions, probabilities, and losses.
+
+    Args:
+        cfg: OmegaConf config with ``model_class``.
+        X_train, y_train: Training features and target.
+        X_val, y_val: Validation features and target.
+        model: Instantiated but unfitted model.
+        fit_params: Keyword arguments for ``model.fit``.
+
+    Returns:
+        Tuple ``(y_pred, y_proba, train_losses, val_losses)``.
+    """
     model_class = cfg.model_class
     fit_params = fit_params.copy()
     
@@ -145,13 +184,19 @@ def get_predictions_and_losses(cfg, X_train, y_train, X_val, y_val, model, fit_p
 
 
 def run_one_fold(cfg, df, pipeline, fold=0, cat_features=None):
-    '''Run training on one fold
+    """Train and evaluate a boosting model on a single fold.
+
+    Args:
+        cfg: OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+        fold: Current fold number.
+        cat_features: List of categorical feature names.
+
     Returns:
-    model - for metrics computation in run_folds_cycle
-    y_true, y_pred - in original units (if log transformation was used)
-    y_proba - if possible
-    fold_loss - metric for optimisation by Optuna (not used in optimisation just for computation of mean and std)
-    '''
+        Tuple ``(model, y_true, y_pred, y_proba, fold_score)`` where targets
+        and predictions are in the original units.
+    """
     seed_everything(cfg.general.seed + fold)
     
     X_train, y_train, X_val, y_val = prepare_data_by_folds(cfg, df, pipeline, fold)
@@ -189,7 +234,15 @@ def run_one_fold(cfg, df, pipeline, fold=0, cat_features=None):
 
 
 def get_tree_number(cfg, model):
-    """Number of boosting rounds to reuse for full training"""
+    """Return the number of boosting rounds to reuse for full training.
+
+    Args:
+        cfg: OmegaConf config with ``model_class``.
+        model: Fitted boosting model.
+
+    Returns:
+        Best number of trees/iterations for the final model.
+    """
     model_class = cfg.model_class
     if model_class == 'xgb':
         best = getattr(model, 'best_iteration', None)
@@ -203,8 +256,21 @@ def get_tree_number(cfg, model):
 
 
 def run_folds_cycle(cfg, df, pipeline, trial=None, cat_features=None):
+    """Run a full cross-validation cycle and assemble out-of-fold predictions.
+
+    Args:
+        cfg: OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+        trial: Optional Optuna trial for pruning.
+        cat_features: List of categorical feature names.
+
+    Returns:
+        Dict with OOF metrics, mean/std loss, tree numbers, and OOF arrays.
+    """
     all_targets, all_preds, all_probas = [], [], []
     all_losses, all_tree_numbers = [], []
+    models, pipelines = [], []
 
     for fold in range(cfg.data.n_splits):
         model, y_true, y_pred, y_proba, fold_loss = run_one_fold(
@@ -221,6 +287,8 @@ def run_folds_cycle(cfg, df, pipeline, trial=None, cat_features=None):
         all_preds.append(y_pred)
         all_probas.append(y_proba)
         all_losses.append(fold_loss)
+        models.append(model)
+        pipelines.append(copy.deepcopy(pipeline))
 
     # OOF assembly
     oof_targets = np.concatenate(all_targets)
@@ -254,6 +322,8 @@ def run_folds_cycle(cfg, df, pipeline, trial=None, cat_features=None):
         'oof_targets': oof_targets,
         'oof_preds': oof_preds,
         'oof_proba': oof_proba,
+        'models': models,
+        'pipelines': pipelines,
     }
     return results
     
@@ -261,7 +331,15 @@ def run_folds_cycle(cfg, df, pipeline, trial=None, cat_features=None):
 ### OPTUNA RUN ###
 
 def suggest_trial_params(cfg, trial: optuna.Trial) -> dict:
-    '''Creates a dict with trial parameters'''
+    """Suggest hyperparameters for the current model class within a trial.
+
+    Args:
+        cfg: OmegaConf config with ``model_class`` and ``task_type``.
+        trial: Optuna trial object.
+
+    Returns:
+        Dict of suggested hyperparameters.
+    """
     model_class = cfg.model_class
     task_type = cfg.task_type
     
@@ -308,7 +386,18 @@ def suggest_trial_params(cfg, trial: optuna.Trial) -> dict:
 
 
 def objective(trial, base_cfg, df, pipeline, cat_features):
+    """Optuna objective: run a CV cycle for a trial and return the OOF loss.
 
+    Args:
+        trial: Optuna trial object.
+        base_cfg: Base OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+        cat_features: List of categorical feature names.
+
+    Returns:
+        Out-of-fold objective metric value.
+    """
     # merging trial params and base config
     trial_params = suggest_trial_params(base_cfg, trial)
     model_class = base_cfg.model_class
@@ -341,10 +430,25 @@ def objective(trial, base_cfg, df, pipeline, cat_features):
         trial.set_user_attr('all_tree_numbers', all_tree_numbers)
         mlflow.log_dict({'all_tree_numbers':all_tree_numbers}, 'all_tree_numbers.json')
 
+        # saving fold models for the ensemble strategy
+        if cfg.result.num_iterations_strategy == 'folds':
+            save_fold_models_trial(cfg.paths.output_dir, results['models'],
+                                   results['pipelines'], trial.number)
+
     return oof_loss
 
 
 def choose_num_iterations(cfg, best_num_iterations):
+    """Aggregate per-fold iteration counts into a single final value.
+
+    Args:
+        cfg: OmegaConf config with ``result.num_iterations_strategy``
+            (``mean`` or ``median``).
+        best_num_iterations: Iteration counts collected across folds.
+
+    Returns:
+        Aggregated iteration count (at least 1).
+    """
     strategy = cfg.result.num_iterations_strategy
     if strategy == 'mean':
         n = int(round(float(np.mean(best_num_iterations))))
@@ -355,11 +459,17 @@ def choose_num_iterations(cfg, best_num_iterations):
     return max(1, n) # to not return 0
 
 def log_best_boosting_config(cfg, best_params, num_iterations=None):
-    '''Creates full config from best params, number of epochs from optuna study 
-    and base cfg
-    best_params - study.best_params from optuna
-    num_iterations - number of epochs/trees from choose_num_iterations 
-    '''
+    """Build and log the final config from Optuna's best parameters.
+
+    Args:
+        cfg: Base OmegaConf config.
+        best_params: ``study.best_params`` from Optuna.
+        num_iterations: Number of trees/iterations from
+            :func:`choose_num_iterations`.
+
+    Returns:
+        Merged OmegaConf config with the best parameters and tree count.
+    """
     # Create nested dict from best_params
     nested = {}
     for key, value in best_params.items():
@@ -391,8 +501,92 @@ def log_best_boosting_config(cfg, best_params, num_iterations=None):
     return best_cfg
 
 
+### FOLD ENSEMBLE ###
+
+def _trial_fold_dir(output_dir, trial_number):
+    """Path to the temporary per-trial fold-models directory."""
+    return os.path.join(output_dir, 'trials', f'trial_{trial_number}')
+
+
+def save_fold_models_trial(output_dir, models, pipelines, trial_number):
+    """Save ``(model, pipeline)`` pairs of a single trial to local disk."""
+    dir_path = _trial_fold_dir(output_dir, trial_number)
+    os.makedirs(dir_path, exist_ok=True)
+    for fold, (model, pipeline) in enumerate(zip(models, pipelines)):
+        joblib.dump({'model': model, 'pipeline': pipeline},
+                    os.path.join(dir_path, f'fold_{fold}.pkl'))
+
+
+def collect_best_fold_models(output_dir, best_trial_number, study_name, n_splits):
+    """Move the best trial's fold models to the final ensemble dir.
+
+    Logs the fold models to MLflow once and returns them as a list of dicts
+    ``{'fold': int, 'model': ..., 'pipeline': ...}``.
+    """
+    src = _trial_fold_dir(output_dir, best_trial_number)
+    dst = os.path.join(output_dir, 'fold_models', study_name)
+    os.makedirs(dst, exist_ok=True)
+
+    fold_models = []
+    for fold in range(n_splits):
+        src_path = os.path.join(src, f'fold_{fold}.pkl')
+        dst_path = os.path.join(dst, f'fold_{fold}.pkl')
+        item = joblib.load(src_path)
+        joblib.dump(item, dst_path)
+        fold_models.append({'fold': fold, 'model': item['model'],
+                            'pipeline': item['pipeline']})
+        mlflow.log_artifact(dst_path, artifact_path='fold_models')
+
+    # cleanup temporary per-trial directories
+    shutil.rmtree(os.path.join(output_dir, 'trials'), ignore_errors=True)
+    return fold_models
+
+
+def predict_fold_ensemble(fold_models, X, cfg):
+    """Average predictions of all fold models on ``X``."""
+    preds_and_probas = []
+    for fm in fold_models:
+        X_t = fm['pipeline'].transform(X)
+        y_pred, y_proba = predict_by_task(fm['model'], X_t, cfg)
+        preds_and_probas.append((y_pred, y_proba))
+    return average_predictions(preds_and_probas, cfg)
+
+
+def evaluate_fold_ensemble(fold_models, X_test, y_test, cfg):
+    """Evaluate the fold ensemble on the test set (mirrors ``final_evaluation``)."""
+    y_pred, y_proba = predict_fold_ensemble(fold_models, X_test, cfg)
+
+    # models trained on log-target predict in log-space; y_test stays raw here
+    if cfg.data.log_transform_target and cfg.task_type == 'regression':
+        y_pred = np.expm1(y_pred)
+
+    metrics = compute_metrics(
+        y_test, y_pred, get_metrics(cfg), y_proba=y_proba)
+
+    obj_name, _ = get_objective_metric(cfg)
+    mlflow.log_metrics({f'test_{k}': v for k, v in metrics.items()})
+    print(f'Test {obj_name}: {metrics[obj_name]:.4f}')
+    return metrics
+
+
 def run_optuna_study(cfg, df, pipeline, study_name, cat_features=None, show_plots=False):
-    best_config, num_trees = cfg, None # just for sure
+    """Run Optuna hyperparameter search for a boosting model.
+
+    Args:
+        cfg: OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+        study_name: Name of the Optuna study.
+        cat_features: List of categorical feature names.
+        show_plots: If True, display study plots interactively.
+
+    Returns:
+        Tuple ``(best_config, num_trees, fold_models)``. For ``mean``/``median``
+        strategies ``num_trees`` holds the chosen tree count; for the ``folds``
+        strategy ``fold_models`` holds the five per-fold models and
+        ``num_trees`` is ``None``.
+    """
+    best_config, num_trees, fold_models = cfg, None, None  # default values
     if cfg.optuna.enabled:
         study = optuna.create_study(
             study_name=study_name,
@@ -422,11 +616,18 @@ def run_optuna_study(cfg, df, pipeline, study_name, cat_features=None, show_plot
             best_tree_numbers = trees_dict[study.best_trial.number]
             mlflow.log_dict({'best_tree_numbers':best_tree_numbers}, 'best_tree_numbers.json')
 
-             # choosing number of trees for best config
-            num_trees = choose_num_iterations(cfg, best_tree_numbers)
+            if cfg.result.num_iterations_strategy == 'folds':
+                # reuse the five fold models trained during the best trial
+                fold_models = collect_best_fold_models(
+                    cfg.paths.output_dir, study.best_trial.number,
+                    study_name, cfg.data.n_splits)
+                best_config = log_best_boosting_config(cfg, study.best_params)
+            else:
+                # choosing number of trees for best config
+                num_trees = choose_num_iterations(cfg, best_tree_numbers)
 
-            # logging best config with choosed num of trees:
-            best_config = log_best_boosting_config(cfg, study.best_params, num_trees)
+                # logging best config with choosed num of trees:
+                best_config = log_best_boosting_config(cfg, study.best_params, num_trees)
 
             # logging study plots
             fig = plot_optuna_study(study, show=show_plots)
@@ -434,8 +635,9 @@ def run_optuna_study(cfg, df, pipeline, study_name, cat_features=None, show_plot
             plt.close(fig)
 
             # logging optuna study.pkl file
-            if cfg.optuna.save_study:          
+            if cfg.optuna.save_study:         
                 study_path = f'{cfg.paths.output_dir}/studies'      
+                os.makedirs(study_path, exist_ok=True) 
                 joblib.dump(study, os.path.join(study_path, f'{study_name}.pkl'))
                 
         print('\n' + '='*100)
@@ -450,15 +652,25 @@ def run_optuna_study(cfg, df, pipeline, study_name, cat_features=None, show_plot
     else:
         print('Optuna study disabled in config')
 
-    return best_config, num_trees
+    return best_config, num_trees, fold_models
 
 ### FULL TRAINING ###
 
 # PREPARУ DATA FOR FULL TRAINING
 
 def prepare_full_data(cfg, df, pipeline, test = None):
-    '''Creates full training data, and test data if needed
-    Returns X_train, y_train and X_test, y_test (optional)'''
+    """Prepare full training data and, optionally, test data.
+
+    Args:
+        cfg: OmegaConf config.
+        df: Training DataFrame.
+        pipeline: Preprocessing pipeline.
+        test: Optional test DataFrame.
+
+    Returns:
+        ``(X_train, y_train)`` or ``(X_train, y_train, X_test, y_test)`` when
+        ``test`` is provided.
+    """
     target_col = cfg.data.target_col
 
     # preparing full train data
@@ -483,7 +695,20 @@ def prepare_full_data(cfg, df, pipeline, test = None):
         return X_train, y_train, X_test, y_test
 
 
-def train_full_boosting(best_cfg, X_train, y_train, cat_features=None, num_trees = None):
+def train_full_boosting(best_cfg, X_train, y_train, cat_features=None, num_trees=None):
+    """Train a boosting model on the full training set.
+
+    Removes early-stopping settings and trains on all available data.
+
+    Args:
+        best_cfg: OmegaConf config with the best parameters.
+        X_train, y_train: Full training features and target.
+        cat_features: List of categorical feature names.
+        num_trees: Number of trees/iterations (overrides config if given).
+
+    Returns:
+        Fitted boosting model.
+    """
     cfg = OmegaConf.create(OmegaConf.to_container(best_cfg, resolve=True))
 
     # deleting early stopping rounds parameter from config
@@ -528,8 +753,21 @@ def train_full_boosting(best_cfg, X_train, y_train, cat_features=None, num_trees
 
 
 def final_evaluation(cfg, model, X_test, y_test):
-    '''Evaluate model on test set using all task metrics.'''
+    """Evaluate the model on the test set with all task metrics.
+
+    Args:
+        cfg: OmegaConf config.
+        model: Fitted model.
+        X_test, y_test: Test features and target.
+
+    Returns:
+        Dict mapping metric names to values.
+    """
     y_pred, y_proba = predict_by_task(model, X_test, cfg)
+
+    # model trained on log-target predicts in log-space; y_test stays raw here
+    if cfg.data.log_transform_target and cfg.task_type == 'regression':
+        y_pred = np.expm1(y_pred)
     
     metrics = compute_metrics(
         y_test, y_pred, get_metrics(cfg), y_proba=y_proba)
@@ -543,7 +781,12 @@ def final_evaluation(cfg, model, X_test, y_test):
 
 
 def save_boosting_model(cfg, model):
-    """Save boosting model to disk and log to MLflow."""
+    """Save the boosting model to disk and log it to MLflow.
+
+    Args:
+        cfg: OmegaConf config with ``model_class``.
+        model: Fitted model to save.
+    """
     model_extensions = {
     'xgb': '.json',
     'lgbm': '.txt',

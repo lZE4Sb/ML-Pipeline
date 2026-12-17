@@ -1,17 +1,22 @@
+"""Metric registry and helpers for all supported task types."""
+
 import numpy as np
 from sklearn import metrics as skm
 
 
 def _rmse(y, p):
+    """Root mean squared error."""
     return float(np.sqrt(skm.mean_squared_error(y, p)))
 
 
 def _rmsle(y, p):
+    """Root mean squared logarithmic error (negative predictions are clipped)."""
     p = np.clip(np.asarray(p, dtype=float), 0, None)  # RMSLE undefined for negative preds
     return float(np.sqrt(skm.mean_squared_log_error(y, p)))
 
 
 def _wape(y, p):
+    """Weighted absolute percentage error."""
     y, p = np.asarray(y, dtype=float), np.asarray(p, dtype=float)
     denom = np.abs(y).sum()
     return float(np.abs(y - p).sum() / denom) if denom > 0 else float('nan')

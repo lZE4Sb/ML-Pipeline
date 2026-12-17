@@ -1,3 +1,5 @@
+"""Plotting helpers: per-task evaluation plots and Optuna study charts."""
+
 import matplotlib.pyplot as plt
 import numpy as np
 import optuna
@@ -6,6 +8,18 @@ from sklearn import metrics as skm
 import mlflow
 
 def plots_by_task(cfg, oof_preds, oof_targets, oof_proba = None):
+    """Generate and log task-specific evaluation plots to MLflow.
+
+    Regression tasks produce predicted-vs-actual and residual plots;
+    classification tasks produce a confusion matrix, and binary tasks
+    additionally produce ROC and precision-recall curves.
+
+    Args:
+        cfg: OmegaConf config with a ``task_type`` field.
+        oof_preds: Out-of-fold predictions.
+        oof_targets: True out-of-fold targets.
+        oof_proba: Predicted probabilities (binary/multiclass only).
+    """
     task_type = cfg.task_type
     
     if task_type == 'regression':
@@ -30,7 +44,16 @@ def plots_by_task(cfg, oof_preds, oof_targets, oof_proba = None):
 
 
 def plot_loss_curves(train_losses_list, val_losses_list, fold_idx=None):
-    '''Plot training and validation loss curves for one or all folds.'''
+    """Plot training and validation loss curves for one or all folds.
+
+    Args:
+        train_losses_list: Train losses (one list per fold) or a single list.
+        val_losses_list: Validation losses (one list per fold) or a single list.
+        fold_idx: If provided, plot only this fold; otherwise plot all folds.
+
+    Returns:
+        matplotlib figure with the loss curves.
+    """
     fig = plt.figure(figsize=(10, 6))
     
     if fold_idx is not None:
@@ -56,7 +79,15 @@ def plot_loss_curves(train_losses_list, val_losses_list, fold_idx=None):
     return fig
 
 def plot_predicted_vs_actual(predictions_list, targets_list):
-    '''Scatter plot of predictions vs actual values across all folds.'''
+    """Scatter plot of predictions vs actual values.
+
+    Args:
+        predictions_list: Predicted values.
+        targets_list: True target values.
+
+    Returns:
+        matplotlib figure with the scatter plot.
+    """
     all_preds = np.asarray(predictions_list).ravel()
     all_targets = np.asarray(targets_list).ravel()
     
@@ -78,7 +109,15 @@ def plot_predicted_vs_actual(predictions_list, targets_list):
     return fig
 
 def plot_residuals(predictions_list, targets_list):
-    '''Plot residual distribution and residuals vs predictions.'''
+    """Plot residual distribution and residuals vs predictions.
+
+    Args:
+        predictions_list: Predicted values.
+        targets_list: True target values.
+
+    Returns:
+        matplotlib figure with both residual plots.
+    """
     all_preds = np.asarray(predictions_list).ravel()
     all_targets = np.asarray(targets_list).ravel()
     residuals = all_targets - all_preds
@@ -108,6 +147,7 @@ def plot_residuals(predictions_list, targets_list):
 
 
 def plot_confusion_matrix(y_true, y_pred):
+    """Plot a labeled confusion matrix."""
     cm = skm.confusion_matrix(y_true, y_pred)
     fig, ax = plt.subplots(figsize=(6, 5))
     im = ax.imshow(cm, cmap='Blues')
@@ -124,6 +164,7 @@ def plot_confusion_matrix(y_true, y_pred):
 
 
 def plot_roc_curve(y_true, y_proba):
+    """Plot the ROC curve with the AUC value."""
     fpr, tpr, _ = skm.roc_curve(y_true, y_proba)
     auc = skm.roc_auc_score(y_true, y_proba)
     fig, ax = plt.subplots(figsize=(6, 6))
@@ -139,6 +180,7 @@ def plot_roc_curve(y_true, y_proba):
 
 
 def plot_pr_curve(y_true, y_proba):
+    """Plot the precision-recall curve with the average precision value."""
     precision, recall, _ = skm.precision_recall_curve(y_true, y_proba)
     ap = skm.average_precision_score(y_true, y_proba)
     fig, ax = plt.subplots(figsize=(6, 6))
@@ -153,9 +195,15 @@ def plot_pr_curve(y_true, y_proba):
 
 
 def plot_optuna_study(study, show=True):
-    '''Plot Optuna optimization history and parameter importance.
-    Returns matplotlib Figure for MLflow logging.
-    '''
+    """Plot Optuna optimization history and parameter importance.
+
+    Args:
+        study: Optuna study object.
+        show: If True, display the figure interactively.
+
+    Returns:
+        matplotlib Figure for MLflow logging.
+    """
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 
     # Optimization history

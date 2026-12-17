@@ -1,4 +1,4 @@
-# Fast test of venv work
+"""Quick sanity check that the virtual environment and sklearn work."""
 
 from sklearn.datasets import load_breast_cancer
 from sklearn.ensemble import RandomForestClassifier

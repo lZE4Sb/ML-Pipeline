@@ -114,7 +114,7 @@ optuna:
 
 ######### RESULTS ############
 result:
-  num_iterations_strategy: median # mean | median
+  num_iterations_strategy: median # mean | median | folds
   mode:
     study: True # optuna study
     train: True # train full model

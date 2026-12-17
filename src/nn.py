@@ -1,4 +1,8 @@
+"""PyTorch (MLP) training and Optuna optimization."""
+
+import copy
 import os
+import shutil
 
 import joblib
 import matplotlib.pyplot as plt
@@ -24,14 +28,23 @@ from src.metrics import (
     get_metrics,
     get_objective_metric,
 )
-from src.predictions import predict_by_task_torch
+from src.predictions import average_predictions, predict_by_task_torch
 
 cfg = OmegaConf.load('config.yaml')
 
 ##### MODEL CREATION FUNCTIONS #####
 
 def create_dataloaders(cfg, X_train, y_train, X_val=None, y_val=None):
-    '''Creates DataLoader(s). Returns (train_loader,) or (train_loader, val_loader).'''
+    """Create DataLoader(s) from numpy/DataFrame inputs.
+
+    Args:
+        cfg: OmegaConf config with ``nn.data.*`` settings.
+        X_train, y_train: Training features and target.
+        X_val, y_val: Optional validation features and target.
+
+    Returns:
+        ``train_loader`` or tuple ``(train_loader, val_loader)``.
+    """
     
     # Convert DataFrame to numpy
     if hasattr(X_train, 'values'):
@@ -90,6 +103,16 @@ def create_dataloaders(cfg, X_train, y_train, X_val=None, y_val=None):
 
 class MLP(nn.Module):
     def __init__(self, input_dim, hidden_dim, num_layers, dropout, activation, output_dim=1):
+        """Initialize the MLP.
+
+        Args:
+            input_dim: Number of input features.
+            hidden_dim: Number of units in each hidden layer.
+            num_layers: Number of hidden layers.
+            dropout: Dropout probability (disabled when 0).
+            activation: Activation name (``relu`` or ``tanh``).
+            output_dim: Size of the output layer.
+        """
         super().__init__()
         
         layers = []
@@ -113,11 +136,27 @@ class MLP(nn.Module):
         self.network = nn.Sequential(*layers)
     
     def forward(self, x):
+        """Forward pass through the network.
+
+        Args:
+            x: Input tensor of shape ``(batch_size, input_dim)``.
+
+        Returns:
+            Output tensor of shape ``(batch_size, output_dim)``.
+        """
         return self.network(x)  # shape: (batch_size, output_dim)
 
 
 def create_optimizer(model, cfg):
-    '''Creates optimizer from config'''
+    """Create the optimizer from config.
+
+    Args:
+        model: PyTorch model.
+        cfg: OmegaConf config with ``nn.training.*`` settings.
+
+    Returns:
+        Configured PyTorch optimizer.
+    """
     opt_name = cfg.nn.training.optimizer
     
     if opt_name == 'adam':
@@ -144,6 +183,16 @@ def create_optimizer(model, cfg):
         raise ValueError(f'Unknown optimizer: {opt_name}')
 
 def create_scheduler(optimizer, cfg, num_epochs=None):
+    """Create a learning-rate scheduler from config.
+
+    Args:
+        optimizer: PyTorch optimizer to schedule.
+        cfg: OmegaConf config with ``nn.training.*`` settings.
+        num_epochs: Number of epochs (used as ``T_max`` for cosine).
+
+    Returns:
+        PyTorch scheduler or None when disabled.
+    """
     sched_name = cfg.nn.training.scheduler
     t_max = num_epochs if num_epochs is not None else cfg.nn.training.epochs
 
@@ -168,7 +217,14 @@ def create_scheduler(optimizer, cfg, num_epochs=None):
 
 
 def create_loss_fn(cfg):
-    '''Creates loss from config'''
+    """Create the loss function from config.
+
+    Args:
+        cfg: OmegaConf config with ``nn.training.loss``.
+
+    Returns:
+        PyTorch loss function or callable.
+    """
     loss_name = cfg.nn.training.loss if hasattr(cfg.nn.training, 'loss') else 'mse'
     
     if loss_name == 'mse':
@@ -187,7 +243,18 @@ def create_loss_fn(cfg):
 ##### MODEL TRAINING FUNCTIONS #####
 
 def train_nn(model, train_loader, val_loader, optimizer, loss_fn, cfg):
-    '''Training loop with early stopping. Returns model, best_val_loss, loss histories and epoch, where training stopped'''
+    """Run a training loop with early stopping.
+
+    Args:
+        model: PyTorch model.
+        train_loader, val_loader: Training and validation DataLoaders.
+        optimizer: Optimizer.
+        loss_fn: Loss function.
+        cfg: OmegaConf config with ``nn.training.*`` settings.
+
+    Returns:
+        Tuple ``(model, best_val_loss, train_losses, val_losses, final_epoch)``.
+    """
     device = torch.device(cfg.nn.training.device)
     model = model.to(device)
 
@@ -277,7 +344,18 @@ def train_nn(model, train_loader, val_loader, optimizer, loss_fn, cfg):
 
 
 def run_one_fold(cfg, df, pipeline, fold=0):
-    '''Train one fold. Returns model, val_loss, predictions, targets, loss histories and final epoch'''
+    """Train the MLP on a single fold and collect predictions.
+
+    Args:
+        cfg: OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+        fold: Current fold number.
+
+    Returns:
+        Tuple ``(model, best_val_loss, y_pred, y_proba, targets,
+        train_losses, val_losses, final_epoch)``.
+    """
     seed_everything(cfg.general.seed + fold)
     
     X_train, y_train, X_val, y_val = prepare_data_by_folds(cfg, 
@@ -326,10 +404,22 @@ def run_one_fold(cfg, df, pipeline, fold=0):
 
 
 def run_folds_cycle(cfg, df, pipeline, trial=None):
+    """Run a full CV cycle for the MLP and assemble OOF predictions.
+
+    Args:
+        cfg: OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+        trial: Optional Optuna trial for pruning.
+
+    Returns:
+        Dict with mean/std loss, fold losses, OOF arrays, and epoch counts.
+    """
     fold_losses = []
     all_y_pred, all_y_proba, all_targets = [], [], []
     all_train_losses, all_val_losses = [], []
     num_epochs = []
+    models, pipelines = [], []
 
     for fold in range(cfg.data.n_splits):
         model, best_fold_val_loss, y_pred, y_proba, targets, train_losses, val_losses, final_epoch = run_one_fold(
@@ -341,6 +431,8 @@ def run_folds_cycle(cfg, df, pipeline, trial=None):
         all_train_losses.append(train_losses)
         all_val_losses.append(val_losses)
         num_epochs.append(final_epoch)
+        models.append(model)
+        pipelines.append(copy.deepcopy(pipeline))
 
         # prunung
         if trial is not None:
@@ -376,14 +468,23 @@ def run_folds_cycle(cfg, df, pipeline, trial=None):
         'oof_targets': oof_targets,
         'train_losses': all_train_losses,
         'val_losses': all_val_losses,
-        'num_epochs': num_epochs
+        'num_epochs': num_epochs,
+        'models': models,
+        'pipelines': pipelines,
     }
     return results
 
 ##### OPTUNA FUNCTIONS #####
 
 def suggest_trial_params(trial: optuna.Trial) -> dict:
-    '''Creates a dict with trial parameters'''
+    """Suggest MLP hyperparameters for a single Optuna trial.
+
+    Args:
+        trial: Optuna trial object.
+
+    Returns:
+        Dict with nested ``nn`` parameters to merge into the config.
+    """
     optimizer_name = trial.suggest_categorical(
         'nn.training.optimizer', ['adam', 'sgd', 'rmsprop']
     )
@@ -420,6 +521,16 @@ def suggest_trial_params(trial: optuna.Trial) -> dict:
 
 
 def choose_num_iterations(cfg, best_num_iterations):
+    """Aggregate per-fold epoch counts into a single final value.
+
+    Args:
+        cfg: OmegaConf config with ``result.num_iterations_strategy``
+            (``mean`` or ``median``).
+        best_num_iterations: Epoch counts collected across folds.
+
+    Returns:
+        Aggregated epoch count (at least 1).
+    """
     strategy = cfg.result.num_iterations_strategy
     if strategy == 'mean':
         n = int(round(float(np.mean(best_num_iterations))))
@@ -431,11 +542,16 @@ def choose_num_iterations(cfg, best_num_iterations):
 
 
 def log_best_config(cfg, best_params, num_iterations=None):
-    '''Creates full config from best params, number of epochs from optuna study 
-    and base cfg
-    best_params - study.best_params from optuna
-    num_iterations - number of epochs/trees from choose_num_iterations 
-    '''
+    """Build and log the final config from Optuna's best parameters.
+
+    Args:
+        cfg: Base OmegaConf config.
+        best_params: ``study.best_params`` from Optuna.
+        num_iterations: Number of epochs from :func:`choose_num_iterations`.
+
+    Returns:
+        Merged OmegaConf config with the best parameters and epoch count.
+    """
     # Create nested dict from best_params
     nested = {}
     for key, value in best_params.items():
@@ -460,7 +576,17 @@ def log_best_config(cfg, best_params, num_iterations=None):
 
 
 def objective(trial: optuna.Trial, base_cfg, df, pipeline) -> float:
-    
+    """Optuna objective: run a CV cycle for a trial and return the OOF loss.
+
+    Args:
+        trial: Optuna trial object.
+        base_cfg: Base OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+
+    Returns:
+        Out-of-fold objective metric value.
+    """
     # Create trial config
     trial_params = suggest_trial_params(trial)
     cfg = OmegaConf.merge(base_cfg, OmegaConf.create(trial_params))
@@ -492,11 +618,107 @@ def objective(trial: optuna.Trial, base_cfg, df, pipeline) -> float:
 
         num_epochs = results['num_epochs']
         trial.set_user_attr('num_epochs', num_epochs)
+
+        # saving fold models for the ensemble strategy
+        if cfg.result.num_iterations_strategy == 'folds':
+            save_fold_models_trial(cfg.paths.output_dir, results['models'],
+                                   results['pipelines'], trial.number)
     return oof_loss
 
 
+### FOLD ENSEMBLE ###
+
+def _trial_fold_dir(output_dir, trial_number):
+    """Path to the temporary per-trial fold-models directory."""
+    return os.path.join(output_dir, 'trials', f'trial_{trial_number}')
+
+
+def save_fold_models_trial(output_dir, models, pipelines, trial_number):
+    """Save ``(model, pipeline)`` pairs of a single trial to local disk."""
+    dir_path = _trial_fold_dir(output_dir, trial_number)
+    os.makedirs(dir_path, exist_ok=True)
+    for fold, (model, pipeline) in enumerate(zip(models, pipelines)):
+        joblib.dump({'model': model, 'pipeline': pipeline},
+                    os.path.join(dir_path, f'fold_{fold}.pkl'))
+
+
+def collect_best_fold_models(output_dir, best_trial_number, study_name, n_splits):
+    """Move the best trial's fold models to the final ensemble dir.
+
+    Logs the fold models to MLflow once and returns them as a list of dicts
+    ``{'fold': int, 'model': ..., 'pipeline': ...}``.
+    """
+    src = _trial_fold_dir(output_dir, best_trial_number)
+    dst = os.path.join(output_dir, 'fold_models', study_name)
+    os.makedirs(dst, exist_ok=True)
+
+    fold_models = []
+    for fold in range(n_splits):
+        src_path = os.path.join(src, f'fold_{fold}.pkl')
+        dst_path = os.path.join(dst, f'fold_{fold}.pkl')
+        item = joblib.load(src_path)
+        joblib.dump(item, dst_path)
+        fold_models.append({'fold': fold, 'model': item['model'],
+                            'pipeline': item['pipeline']})
+        mlflow.log_artifact(dst_path, artifact_path='fold_models')
+
+    # cleanup temporary per-trial directories
+    shutil.rmtree(os.path.join(output_dir, 'trials'), ignore_errors=True)
+    return fold_models
+
+
+def predict_fold_ensemble(fold_models, X, cfg):
+    """Average predictions of all fold models on ``X``."""
+    device = torch.device(cfg.nn.training.device)
+    preds_and_probas = []
+    for fm in fold_models:
+        X_t = fm['pipeline'].transform(X)
+        if hasattr(X_t, 'values'):
+            X_t = X_t.values
+        X_tensor = torch.FloatTensor(X_t)
+        model = fm['model'].to(device)
+        model.eval()
+        with torch.no_grad():
+            logits = model(X_tensor.to(device)).squeeze(-1).cpu().numpy()
+        y_pred, y_proba = predict_by_task_torch(logits, cfg)
+        preds_and_probas.append((y_pred, y_proba))
+    return average_predictions(preds_and_probas, cfg)
+
+
+def evaluate_fold_ensemble(fold_models, X_test, y_test, cfg):
+    """Evaluate the fold ensemble on the test set (mirrors ``final_evaluation``)."""
+    y_pred, y_proba = predict_fold_ensemble(fold_models, X_test, cfg)
+
+    # models trained on log-target predict in log-space; y_test stays raw here
+    if cfg.data.log_transform_target and cfg.task_type == 'regression':
+        y_pred = np.expm1(y_pred)
+
+    metrics = compute_metrics(
+        y_test, y_pred, get_metrics(cfg), y_proba=y_proba)
+    obj_name, _ = get_objective_metric(cfg)
+
+    mlflow.log_metrics({f'test_{k}': v for k, v in metrics.items()})
+    print(f'Test {obj_name}: {metrics[obj_name]:.4f}')
+    return metrics
+
+
 def run_optuna_study(cfg, df, pipeline, study_name, show_plots=False):
-    best_config, best_num_epochs = cfg, None
+    """Run Optuna hyperparameter search for the MLP.
+
+    Args:
+        cfg: OmegaConf config.
+        df: DataFrame with the fold column.
+        pipeline: Preprocessing pipeline.
+        study_name: Name of the Optuna study.
+        show_plots: If True, display study plots interactively.
+
+    Returns:
+        Tuple ``(best_config, best_num_epochs, fold_models)``. For
+        ``mean``/``median`` strategies ``best_num_epochs`` holds the chosen
+        epoch count; for the ``folds`` strategy ``fold_models`` holds the five
+        per-fold models and ``best_num_epochs`` is ``None``.
+    """
+    best_config, best_num_epochs, fold_models = cfg, None, None
     if cfg.optuna.enabled:
         study = optuna.create_study(
             study_name=study_name,
@@ -528,11 +750,18 @@ def run_optuna_study(cfg, df, pipeline, study_name, show_plots=False):
             best_num_epochs = epochs_dict[study.best_trial.number]
             mlflow.log_dict({'best_num_epochs':best_num_epochs}, 'best_num_epochs.json')
 
-            # choosing number of epochs for best config
-            num_epochs = choose_num_iterations(cfg, best_num_epochs)
+            if cfg.result.num_iterations_strategy == 'folds':
+                # reuse the five fold models trained during the best trial
+                fold_models = collect_best_fold_models(
+                    cfg.paths.output_dir, study.best_trial.number,
+                    study_name, cfg.data.n_splits)
+                best_config = log_best_config(cfg, study.best_params)
+            else:
+                # choosing number of epochs for best config
+                num_epochs = choose_num_iterations(cfg, best_num_epochs)
 
-            # logging best config with choosed num of epochs:
-            best_config = log_best_config(cfg, study.best_params, num_epochs)
+                # logging best config with choosed num of epochs:
+                best_config = log_best_config(cfg, study.best_params, num_epochs)
 
             # logging study plots
             fig = plot_optuna_study(study, show=show_plots)
@@ -541,7 +770,8 @@ def run_optuna_study(cfg, df, pipeline, study_name, show_plots=False):
 
             # logging optuna study.pkl file
             if cfg.optuna.save_study:    
-                study_path = f'{cfg.paths.output_dir}/studies'      
+                study_path = f'{cfg.paths.output_dir}/studies'    
+                os.makedirs(study_path, exist_ok=True)  
                 joblib.dump(study, os.path.join(study_path, f'{study_name}.pkl'))
 
         print(f'Best trial: {study.best_trial.number}')
@@ -551,13 +781,23 @@ def run_optuna_study(cfg, df, pipeline, study_name, show_plots=False):
     else:
         print('Optuna study disabled in config')
 
-    return best_config, best_num_epochs # best params for full training
+    return best_config, best_num_epochs, fold_models # best params for full training
 
 ##### FULL TRAINING #####
 
 def prepare_full_data(cfg, df, pipeline, test = None):
-    '''Creates full training data, and test data if needed
-    Returns X_train, y_train and X_test, y_test (optional)'''
+    """Prepare full training data and, optionally, test data.
+
+    Args:
+        cfg: OmegaConf config.
+        df: Training DataFrame.
+        pipeline: Preprocessing pipeline.
+        test: Optional test DataFrame.
+
+    Returns:
+        ``(X_train, y_train)`` or ``(X_train, y_train, X_test, y_test)`` when
+        ``test`` is provided.
+    """
     target_col = cfg.data.target_col
 
     # preparing full train data
@@ -586,8 +826,19 @@ def prepare_full_data(cfg, df, pipeline, test = None):
     
 
 def train_final_nn(model, train_loader, optimizer, loss_fn, cfg, num_epochs=None):
-    '''Training loop without validation or early stopping. Returns model and train_losses.
-    num_epochs - if missing, taken from config'''
+    """Train the final MLP without validation or early stopping.
+
+    Args:
+        model: PyTorch model.
+        train_loader: Training DataLoader.
+        optimizer: Optimizer.
+        loss_fn: Loss function.
+        cfg: OmegaConf config with ``nn.training.*`` settings.
+        num_epochs: Number of epochs (taken from config when missing).
+
+    Returns:
+        Tuple ``(model, train_losses)``.
+    """
     device = torch.device(cfg.nn.training.device)
     model = model.to(device)
     verbose = cfg.nn.training.verbose
@@ -633,7 +884,16 @@ def train_final_nn(model, train_loader, optimizer, loss_fn, cfg, num_epochs=None
 
 
 def final_evaluation(cfg, model, test_loader):
-    '''Evaluate model on test dataloader'''
+    """Evaluate the MLP on a test DataLoader.
+
+    Args:
+        cfg: OmegaConf config.
+        model: PyTorch model.
+        test_loader: Test DataLoader.
+
+    Returns:
+        Dict mapping metric names to values.
+    """
     device = torch.device(cfg.nn.training.device)
     model = model.to(device)
     model.eval()
@@ -662,6 +922,11 @@ def final_evaluation(cfg, model, test_loader):
 
 
 def save_model(model):
+    """Save the PyTorch model state dict to disk and log it to MLflow.
+
+    Args:
+        model: PyTorch model to save.
+    """
     model_path = 'model.pth'
     torch.save(model.state_dict(), model_path)
     mlflow.log_artifact(model_path)

@@ -1,3 +1,5 @@
+"""Utilities for reproducible random seed initialization across libraries."""
+
 import os
 import random
 
@@ -7,7 +9,16 @@ from omegaconf import OmegaConf
 
 cfg = OmegaConf.load('config.yaml')
 
+
 def seed_everything(seed):
+    """Seed all random number generators for reproducible runs.
+
+    Sets the Python hash seed, Python random, NumPy and PyTorch generators
+    (including CUDA) and forces cuDNN into deterministic mode.
+
+    Args:
+        seed: Integer seed used for every random source.
+    """
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)

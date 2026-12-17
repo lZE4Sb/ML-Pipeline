@@ -20,3 +20,9 @@ env/
 .vscode/
 
 .ipynb_checkpoints/
+
+# raw data
+data/
+
+# track OpenCode config despite *.json
+!.opencode/opencode.json
